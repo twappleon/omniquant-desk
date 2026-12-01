@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniQuantAI — Grok Bot Brain</title>
+  <link rel="stylesheet" href="./src/styles.css" />
+</head>
+<body>
+  <div class="desktop-bg">
+    <div class="window-shell">
+      <!-- macOS Titlebar -->
+      <header class="titlebar">
+        <div class="traffic-lights" aria-hidden="true">
+          <span class="dot red"></span>
+          <span class="dot yellow"></span>
+          <span class="dot green"></span>
+        </div>
+        <div class="titlebar-center">
+          Grok Bot Brain &bull; overnight &bull; six agents &bull; log first
+        </div>
+        <div class="titlebar-actions">
+          <div class="speed-group" role="group" aria-label="Simulation speed">
+            <button class="speed-btn active" data-speed="1">1x</button>
+            <button class="speed-btn" data-speed="2">2x</button>
+            <button class="speed-btn" data-speed="4">4x</button>
+          </div>
+          <button id="reset-btn" class="ghost-btn" title="Reset overnight session">Reset</button>
+        </div>
+      </header>
+
+      <!-- Top Hero / KPI Header -->
+      <section class="hero-bar">
+        <div class="hero-left">
+          <button id="toggle-run-btn" class="play-pause-btn running" aria-label="Pause or resume simulation">
+            <span class="icon-pause" id="run-icon">
+              <span></span><span></span>
+            </span>
+          </button>
+          <div class="hero-title-group">
+            <div class="hero-title-row">
+              <h1 class="hero-title">Grok Bot <span class="accent-gold">Brain</span></h1>
+              <span class="pill pill-indigo">six agents</span>
+            </div>
+            <div class="hero-status-row">
+              <span class="status-dot" id="status-dot"></span>
+              <span id="status-text" class="status-label">running</span>
+              <span class="sep">&bull;</span>
+              <span id="elapsed-clock" class="mono-timer">04:37:46</span>
+            </div>
+            <div class="hero-subtitle">every trade gets a reason</div>
+          </div>
+        </div>
+
+        <div class="hero-kpis">
+          <div class="kpi-block">
+            <div id="kpi-balance" class="kpi-value balance-green">$1,496.38</div>
+            <div class="kpi-label">balance</div>
+          </div>
+          <div class="kpi-block">
+            <div id="kpi-trades" class="kpi-value">25</div>
+            <div class="kpi-label">trades</div>
+          </div>
+          <div class="kpi-block">
+            <div id="kpi-wins" class="kpi-value text-green">21</div>
+            <div class="kpi-label">wins</div>
+          </div>
+          <div class="kpi-block">
+            <div id="kpi-losses" class="kpi-value text-red">4</div>
+            <div class="kpi-label">losses</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Workspace Grid -->
+      <main class="workspace-grid">
+        <!-- Left Sidebar: 7 Agents -->
+        <aside class="agents-sidebar">
+          <div class="section-header">
+            <span class="section-title">AGENTS</span>
+            <span class="section-meta" id="agents-online">6 online</span>
+          </div>
+          <div id="agents-list" class="agents-list"></div>
+        </aside>
+
+        <!-- Right Main Content -->
+        <div class="main-column">
+          <!-- Live Flow Pipeline -->
+          <section class="card flow-card">
+            <div class="card-header">
+              <div class="card-title-row">
+                <span class="live-pulse"></span>
+                <span class="card-title">LIVE FLOW &bull; SCAN &rarr; CHECK &rarr; SIZE &rarr; EXEC &rarr; LOG</span>
+              </div>
+              <span class="card-meta" id="checked-count">checked 136</span>
+            </div>
+
+            <div id="token-strip" class="token-strip"></div>
+
+            <div class="pipeline-stage" id="pipeline-stage">
+              <svg class="pipeline-svg" viewBox="0 0 720 150" preserveAspectRatio="none" aria-hidden="true">
+                <!-- Connector from Token Strip to Rug Check -->
+                <path id="path-scan-rug" class="flow-path dashed-amber" d="M 180 12 C 180 65, 225 78, 265 78" />
+                <!-- Connector from Rug Check to Executor -->
+                <path id="path-rug-exec" class="flow-path dashed-emerald" d="M 355 78 C 420 78, 490 78, 555 78" />
+                <!-- Secondary branch to Sizer/Logger -->
+                <path id="path-rug-drop" class="flow-path dashed-red" d="M 310 132 L 310 155" />
+              </svg>
+
+              <div class="node-wrapper node-rug-pos">
+                <div class="node-badge-top" id="rug-badge-top">FILTERED</div>
+                <div class="pipeline-node node-rug" id="node-rug">
+                  <div class="node-ring ring-red" id="rug-ring"></div>
+                  <div class="node-icon-inner">&#9888;</div>
+                </div>
+                <div class="node-caption">
+                  <div class="node-name">RUG CHECK</div>
+                  <div class="node-sub" id="rug-node-sub">FILTERED $WAFFY</div>
+                </div>
+              </div>
+
+              <div class="flow-mid-label" id="flow-mid-label">
+                pass &rarr; size &rarr; enter
+              </div>
+
+              <div class="node-wrapper node-exec-pos">
+                <div class="pipeline-node node-exec" id="node-exec">
+                  <div class="node-ring ring-gold" id="exec-ring"></div>
+                  <div class="node-icon-inner">||</div>
+                </div>
+                <div class="node-caption">
+                  <div class="node-name">EXECUTOR</div>
+                  <div class="node-sub pill-flat" id="exec-node-sub">FLAT</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 4-Column Mini KPI Strip -->
+          <section class="mini-kpi-grid">
+            <div class="card mini-kpi">
+              <div class="mini-kpi-head text-red">&#9888; FILTERED</div>
+              <div class="mini-kpi-val" id="mini-filtered">13</div>
+              <div class="mini-kpi-sub" id="mini-skipped">+ 4 skipped</div>
+            </div>
+            <div class="card mini-kpi">
+              <div class="mini-kpi-head text-indigo">&#9670; SIZER</div>
+              <div class="mini-kpi-val" id="mini-sizer">0% eq</div>
+              <div class="mini-kpi-sub" id="mini-sizer-sub">waiting</div>
+            </div>
+            <div class="card mini-kpi">
+              <div class="mini-kpi-head text-orange">&#9636; LOGGER</div>
+              <div class="mini-kpi-val" id="mini-logger">line #127</div>
+              <div class="mini-kpi-sub">each with a reason</div>
+            </div>
+            <div class="card mini-kpi">
+              <div class="mini-kpi-head text-blue">&#9673; EQUITY</div>
+              <div class="mini-kpi-val text-green" id="mini-equity">+$58.32</div>
+              <div class="mini-kpi-sub">last close</div>
+            </div>
+          </section>
+
+          <!-- Middle Row: Trade Entry vs Exit + tail -f night.log -->
+          <section class="middle-split">
+            <div class="card trade-card">
+              <div class="card-header">
+                <span class="card-title">TRADE &bull; ENTRY VS EXIT</span>
+                <span class="pill pill-slate" id="trade-status-pill">CLOSED</span>
+              </div>
+              <div class="trade-headline">
+                <span class="trade-symbol" id="trade-symbol">$UMBRO</span>
+                <span class="trade-pnl text-green" id="trade-pnl">+$58.32</span>
+              </div>
+              <div class="trade-metrics">
+                <div class="tm-row"><span>entry</span><strong id="trade-entry">0.02870</strong></div>
+                <div class="tm-row"><span>exit</span><strong id="trade-exit">0.03301</strong></div>
+                <div class="tm-row"><span>slip</span><strong id="trade-slip">1.31%</strong></div>
+                <div class="tm-row"><span>size</span><strong id="trade-size">27% of equity</strong></div>
+              </div>
+              <div class="trade-reasons">
+                <div><span class="reason-key">reason:</span> <span id="trade-reason">volume 7.4x in 4m &bull; 2.8k holders</span></div>
+                <div><span class="reason-key">exit:</span> <span id="trade-exit-reason">take-profit 2R</span></div>
+              </div>
+            </div>
+
+            <div class="card terminal-card">
+              <div class="card-header">
+                <span class="card-title mono">$ tail -f night.log</span>
+                <span class="card-meta" id="terminal-lines">127 lines</span>
+              </div>
+              <div id="terminal-feed" class="terminal-feed"></div>
+            </div>
+          </section>
+
+          <!-- Result: Start vs Now -->
+          <section class="card result-card">
+            <div class="card-header">
+              <span class="card-title">RESULT &bull; start vs now</span>
+              <span class="card-meta">one night &bull; 23:00 - 07:00</span>
+            </div>
+            <div class="result-body">
+              <div class="result-row">
+                <span class="result-label">START</span>
+                <div class="bar-track"><div class="bar-fill-start" id="bar-start"></div></div>
+                <span class="result-amount mono" id="result-start">$141.30</span>
+              </div>
+              <div class="result-row">
+                <span class="result-label">NOW</span>
+                <div class="bar-track">
+                  <div class="bar-fill-now" id="bar-now">
+                    <span class="bar-dot"></span>
+                  </div>
+                </div>
+                <span class="result-amount mono strong" id="result-now">$1,496.38</span>
+              </div>
+              <div class="result-footer">
+                <span class="text-green strong" id="result-wl">21 W / 4 L</span>
+                <span class="card-meta">trade-level detail illustrative</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- Bottom Full Log Table -->
+          <section class="card log-card">
+            <div class="card-header">
+              <span class="card-title">LOG</span>
+              <div class="log-filters" id="log-filters">
+                <button class="filter-chip active" data-filter="ALL">ALL</button>
+                <button class="filter-chip" data-filter="EXIT">EXIT</button>
+                <button class="filter-chip" data-filter="FILTERED">FILTERED</button>
+                <button class="filter-chip" data-filter="SKIP">SKIP</button>
+                <span class="card-meta reading-tag">&bull; reading the log</span>
+              </div>
+            </div>
+            <div id="log-table" class="log-table"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
