@@ -1,0 +1,463 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const SOL_MINT = 'So11111111111111111111111111111111111111112';
+const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+
+export class SolanaDeskEngine {
+  constructor(logFilePath) {
+    this.logFilePath = logFilePath;
+    this.listeners = new Set();
+    this.seenMints = new Set();
+    this.mode = 'LIVE_SOLANA_PAPER'; // 'LIVE_SOLANA_PAPER' | 'SIMULATION'
+    this.running = true;
+    this.lastApiStatus = 'initializing';
+    this.state = this.createInitialState();
+    this.timer = null;
+    this.isTicking = false;
+  }
+
+  createInitialState() {
+    return {
+      mode: this.mode,
+      running: true,
+      apiStatus: 'connecting',
+      elapsedSeconds: 0,
+      balance: 1000.00,
+      startBalance: 1000.00,
+      trades: 0,
+      wins: 0,
+      losses: 0,
+      checkedCount: 0,
+      filteredCount: 0,
+      skippedCount: 0,
+      logLineCount: 0,
+      sizerPct: 0,
+      sizerStatus: 'waiting',
+      executorStatus: 'FLAT',
+      activeStage: 'scanner',
+      lastClosePnl: 0,
+      scannerNext: 'scanning Solana DEX pairs...',
+      rugcheckLast: 'waiting for candidate',
+      sizerNote: '10% max of $1,000.00',
+      executorNote: 'flat • paper mode',
+      loggerNote: 'ready • night.log',
+      openPosition: null, // { mint, symbol, pairAddress, entryPrice, currentPrice, sizeUsd, sizePct, openedAt, highPrice, reason }
+      scannedTokens: [],
+      flowHighlight: {
+        sourceSymbol: 'SOLANA',
+        rugStatus: 'SCANNING',
+        rugDetail: 'fetching DEX Screener',
+        execStatus: 'FLAT',
+        passToExec: false,
+      },
+      featuredTrade: {
+        symbol: '—',
+        status: 'WAITING',
+        pnl: 0,
+        entry: 0,
+        exit: 0,
+        slip: '0.00%',
+        size: '0% of equity',
+        reason: 'waiting for first qualified Solana pair',
+        exitReason: '—',
+      },
+      logs: [],
+    };
+  }
+
+  subscribe(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit() {
+    const payload = JSON.stringify(this.state);
+    for (const fn of this.listeners) {
+      fn(payload);
+    }
+  }
+
+  nowTimeStr() {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+  }
+
+  appendLog(type, symbol, reason, outcome, pnl = 0) {
+    this.state.logLineCount += 1;
+    const entry = {
+      line: this.state.logLineCount,
+      time: this.nowTimeStr().slice(0, 5),
+      type,
+      symbol,
+      reason,
+      outcome,
+      pnl,
+    };
+    this.state.logs = [entry, ...this.state.logs].slice(0, 60);
+    this.state.loggerNote = `line #${entry.line} • ${type.toLowerCase()} ${symbol}`;
+
+    const fileLine = `[${new Date().toISOString()}] #${entry.line} ${type} ${symbol} | ${outcome} | reason: ${reason}\n`;
+    try {
+      fs.appendFileSync(this.logFilePath, fileLine, 'utf8');
+    } catch {
+      // ignore disk write errors
+    }
+  }
+
+  async fetchJson(url, timeoutMs = 6000) {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': 'OmniQuantAI-Desk/1.0' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  async scanSolanaPairs() {
+    // 1. Fetch latest boosted/active tokens on DEX Screener
+    const boosts = await this.fetchJson('https://api.dexscreener.com/token-boosts/latest/v1');
+    const solMints = (Array.isArray(boosts) ? boosts : [])
+      .filter((b) => b.chainId === 'solana' && b.tokenAddress)
+      .map((b) => b.tokenAddress);
+
+    const uniqueMints = [...new Set(solMints)].slice(0, 12);
+    if (uniqueMints.length === 0) return [];
+
+    // 2. Fetch live pair metrics for those Solana tokens
+    const pairResp = await this.fetchJson(
+      `https://api.dexscreener.com/latest/dex/tokens/${uniqueMints.join(',')}`
+    );
+    const pairs = Array.isArray(pairResp?.pairs) ? pairResp.pairs : [];
+
+    // Pick best liquidity pair per base token
+    const byMint = new Map();
+    for (const p of pairs) {
+      if (p.chainId !== 'solana' || !p.baseToken?.address) continue;
+      const liq = Number(p.liquidity?.usd || 0);
+      const existing = byMint.get(p.baseToken.address);
+      if (!existing || liq > Number(existing.liquidity?.usd || 0)) {
+        byMint.set(p.baseToken.address, p);
+      }
+    }
+    return [...byMint.values()];
+  }
+
+  async checkRugRisk(mint, pair) {
+    const liqUsd = Number(pair.liquidity?.usd || 0);
+    const vol5m = Number(pair.volume?.m5 || 0);
+    const vol1h = Number(pair.volume?.h1 || 0);
+
+    if (liqUsd < 20000) {
+      return { ok: false, type: 'SKIP', reason: `liquidity $${Math.round(liqUsd).toLocaleString()} < $20k floor` };
+    }
+    if (vol1h < 10000 && vol5m < 2500) {
+      return { ok: false, type: 'SKIP', reason: `low volume (5m $${Math.round(vol5m)})` };
+    }
+
+    // Query RugCheck.xyz public summary
+    try {
+      const report = await this.fetchJson(`https://api.rugcheck.xyz/v1/tokens/${mint}/report/summary`, 5000);
+      const score = Number(report?.score ?? 0);
+      const risks = Array.isArray(report?.risks) ? report.risks : [];
+      const dangerRisk = risks.find((r) => r.level === 'danger');
+
+      if (dangerRisk) {
+        return { ok: false, type: 'FILTERED', reason: `RugCheck: ${dangerRisk.name || dangerRisk.description}` };
+      }
+      if (score > 2500) {
+        return { ok: false, type: 'FILTERED', reason: `RugCheck risk score ${score} > 2500` };
+      }
+      return {
+        ok: true,
+        score,
+        liqUsd,
+        vol5m,
+        vol1h,
+        detail: `score ${score} • liq $${Math.round(liqUsd / 1000)}k`,
+      };
+    } catch {
+      // Fallback to DEX Screener metrics if RugCheck is rate-limited
+      const fdv = Number(pair.fdv || 0);
+      if (fdv > 0 && liqUsd / fdv < 0.01) {
+        return { ok: false, type: 'FILTERED', reason: 'thin LP ratio (<1% of FDV)' };
+      }
+      return {
+        ok: true,
+        score: null,
+        liqUsd,
+        vol5m,
+        vol1h,
+        detail: `liq $${Math.round(liqUsd / 1000)}k • 1h $${Math.round(vol1h / 1000)}k`,
+      };
+    }
+  }
+
+  async estimateJupiterSlippage(outputMint, usdAmount) {
+    try {
+      // Approximate 1 SOL ~ $180 -> lamports for paper size quote check
+      const lamports = Math.max(10_000_000, Math.round((usdAmount / 180) * 1e9));
+      const url = `https://lite-api.jup.ag/swap/v1/quote?inputMint=${SOL_MINT}&outputMint=${outputMint}&amount=${lamports}&slippageBps=200`;
+      const q = await this.fetchJson(url, 5000);
+      const impactPct = Math.abs(Number(q?.priceImpactPct || 0)) * 100;
+      return `${impactPct.toFixed(2)}%`;
+    } catch {
+      return '0.85%';
+    }
+  }
+
+  async monitorOpenPosition() {
+    const pos = this.state.openPosition;
+    if (!pos) return;
+
+    this.state.activeStage = 'executor';
+    try {
+      const data = await this.fetchJson(`https://api.dexscreener.com/latest/dex/tokens/${pos.mint}`, 5000);
+      const pair = (data?.pairs || []).find((p) => p.pairAddress === pos.pairAddress) || data?.pairs?.[0];
+      if (!pair) return;
+
+      const livePrice = Number(pair.priceUsd || pos.currentPrice);
+      if (!livePrice || Number.isNaN(livePrice)) return;
+
+      pos.currentPrice = livePrice;
+      if (livePrice > pos.highPrice) pos.highPrice = livePrice;
+
+      const pctChange = (livePrice - pos.entryPrice) / pos.entryPrice;
+      const drawdownFromHigh = (livePrice - pos.highPrice) / pos.highPrice;
+      const unrealizedPnl = Number((pos.sizeUsd * pctChange).toFixed(2));
+
+      this.state.executorStatus = `OPEN ${pos.symbol}`;
+      this.state.executorNote = `${pos.symbol} ${pctChange >= 0 ? '+' : ''}${(pctChange * 100).toFixed(2)}%`;
+      this.state.featuredTrade = {
+        symbol: pos.symbol,
+        status: 'OPEN',
+        pnl: unrealizedPnl,
+        entry: pos.entryPrice,
+        exit: livePrice,
+        slip: pos.slip,
+        size: `${pos.sizePct}% of equity`,
+        reason: pos.reason,
+        exitReason: 'monitoring live price (TP +15% / SL -8%)',
+      };
+
+      // Check Take-Profit (+15%), Trailing Stop (-6% after +8%), or Stop-Loss (-8%)
+      let closeReason = null;
+      if (pctChange >= 0.15) closeReason = 'take-profit +15% hit';
+      else if (pctChange >= 0.08 && drawdownFromHigh <= -0.06) closeReason = 'trailing stop hit';
+      else if (pctChange <= -0.08) closeReason = 'stop-loss -8% hit';
+
+      if (closeReason) {
+        this.closeOpenPosition(closeReason, livePrice);
+      }
+    } catch {
+      // Keep position open on transient fetch failure
+    }
+  }
+
+  closeOpenPosition(exitReason, exitPrice = null) {
+    const pos = this.state.openPosition;
+    if (!pos) return;
+
+    const finalPrice = exitPrice ?? pos.currentPrice;
+    const pctChange = (finalPrice - pos.entryPrice) / pos.entryPrice;
+    const pnl = Number((pos.sizeUsd * pctChange).toFixed(2));
+
+    this.state.balance = Number((this.state.balance + pnl).toFixed(2));
+    this.state.trades += 1;
+    if (pnl >= 0) this.state.wins += 1;
+    else this.state.losses += 1;
+    this.state.lastClosePnl = pnl;
+
+    this.state.featuredTrade = {
+      symbol: pos.symbol,
+      status: 'CLOSED',
+      pnl,
+      entry: pos.entryPrice,
+      exit: finalPrice,
+      slip: pos.slip,
+      size: `${pos.sizePct}% of equity`,
+      reason: pos.reason,
+      exitReason,
+    };
+
+    const outcome = `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`;
+    this.appendLog('EXIT', pos.symbol, exitReason, outcome, pnl);
+
+    this.state.openPosition = null;
+    this.state.executorStatus = 'FLAT';
+    this.state.executorNote = 'flat • paper mode';
+    this.state.sizerPct = 0;
+    this.state.sizerStatus = 'waiting';
+    this.state.activeStage = 'equity';
+  }
+
+  async stepLiveSolana() {
+    if (this.state.openPosition) {
+      await this.monitorOpenPosition();
+      return;
+    }
+
+    try {
+      this.state.activeStage = 'scanner';
+      const pairs = await this.scanSolanaPairs();
+      this.state.apiStatus = 'connected (DEX Screener + RugCheck)';
+
+      if (pairs.length === 0) {
+        this.state.scannerNext = 'no boosted Solana pairs right now';
+        return;
+      }
+
+      // Update top 4 scanned cards
+      this.state.scannedTokens = pairs.slice(0, 4).map((p) => {
+        const sym = `$${(p.baseToken.symbol || 'UNK').slice(0, 8)}`;
+        const chg = Number(p.priceChange?.m5 || 0);
+        return {
+          symbol: sym,
+          meta: `liq $${Math.round(Number(p.liquidity?.usd || 0) / 1000)}k • ${chg >= 0 ? '+' : ''}${chg.toFixed(1)}%`,
+          status: 'queued',
+        };
+      });
+
+      // Pick first unseen pair (or cycle oldest)
+      let candidate = pairs.find((p) => !this.seenMints.has(p.baseToken.address));
+      if (!candidate) {
+        this.seenMints.clear();
+        candidate = pairs[0];
+      }
+      const mint = candidate.baseToken.address;
+      const symbol = `$${(candidate.baseToken.symbol || 'UNK').slice(0, 8)}`;
+      this.seenMints.add(mint);
+      this.state.checkedCount += 1;
+      this.state.scannerNext = `next ${symbol} • liq $${Math.round(Number(candidate.liquidity?.usd || 0) / 1000)}k`;
+
+      // Stage 2: RUG CHECK
+      this.state.activeStage = 'rugcheck';
+      const rug = await this.checkRugRisk(mint, candidate);
+
+      if (!rug.ok) {
+        if (rug.type === 'FILTERED') this.state.filteredCount += 1;
+        else this.state.skippedCount += 1;
+
+        this.state.rugcheckLast = `${rug.type.toLowerCase()} ${symbol}`;
+        this.state.scannedTokens = this.state.scannedTokens.map((c, idx) =>
+          idx === 0 ? { ...c, status: 'filtered' } : c
+        );
+        this.state.flowHighlight = {
+          sourceSymbol: symbol,
+          rugStatus: rug.type,
+          rugDetail: rug.reason,
+          execStatus: 'FLAT',
+          passToExec: false,
+        };
+        this.appendLog(rug.type, symbol, rug.reason, 'not traded', 0);
+        return;
+      }
+
+      // Stage 3: SIZER
+      this.state.activeStage = 'sizer';
+      const sizePct = rug.liqUsd > 100000 ? 12 : 8;
+      const sizeUsd = Number((this.state.balance * (sizePct / 100)).toFixed(2));
+      this.state.sizerPct = sizePct;
+      this.state.sizerStatus = `sized ${sizePct}%`;
+      this.state.sizerNote = `${sizePct}% of $${this.state.balance.toFixed(2)}`;
+      this.state.rugcheckLast = `passed ${symbol}`;
+
+      // Stage 4: EXECUTOR (Jupiter Quote Slippage Check + Paper Entry)
+      const slipStr = await this.estimateJupiterSlippage(mint, sizeUsd);
+      const slipNum = parseFloat(slipStr);
+      if (slipNum > 2.0) {
+        this.state.skippedCount += 1;
+        this.appendLog('SKIP', symbol, `slippage ${slipStr} > 2.0% cap`, 'not traded', 0);
+        return;
+      }
+
+      const entryPrice = Number(candidate.priceUsd || 0);
+      if (!entryPrice || Number.isNaN(entryPrice)) return;
+
+      const reason = `Solana ${rug.detail} • 5m ${Number(candidate.priceChange?.m5 || 0).toFixed(1)}%`;
+      this.state.openPosition = {
+        mint,
+        symbol,
+        pairAddress: candidate.pairAddress,
+        entryPrice,
+        currentPrice: entryPrice,
+        highPrice: entryPrice,
+        sizeUsd,
+        sizePct,
+        slip: slipStr,
+        reason,
+        openedAt: Date.now(),
+      };
+
+      this.state.activeStage = 'executor';
+      this.state.executorStatus = `OPEN ${symbol}`;
+      this.state.executorNote = `paper long ${symbol}`;
+      this.state.scannedTokens = this.state.scannedTokens.map((c, idx) =>
+        idx === 0 ? { ...c, status: 'passed' } : c
+      );
+      this.state.flowHighlight = {
+        sourceSymbol: symbol,
+        rugStatus: 'PASSED',
+        rugDetail: rug.detail,
+        execStatus: `OPEN ${symbol}`,
+        passToExec: true,
+      };
+      this.state.featuredTrade = {
+        symbol,
+        status: 'OPEN',
+        pnl: 0,
+        entry: entryPrice,
+        exit: entryPrice,
+        slip: slipStr,
+        size: `${sizePct}% of equity`,
+        reason,
+        exitReason: 'monitoring live price (TP +15% / SL -8%)',
+      };
+      this.appendLog('ENTER', symbol, reason, `paper $${sizeUsd.toFixed(2)}`, 0);
+    } catch (err) {
+      this.state.apiStatus = `API retry (${err.message})`;
+      this.state.scannerNext = `retrying Solana feed: ${err.message}`;
+    }
+  }
+
+  start() {
+    if (this.timer) return;
+    // 1s clock + every 6s live Solana scan/monitor
+    let counter = 0;
+    this.stepLiveSolana().then(() => this.emit());
+
+    this.timer = setInterval(async () => {
+      if (!this.state.running) return;
+      this.state.elapsedSeconds += 1;
+      counter += 1;
+      if (counter % 6 === 0 && !this.isTicking) {
+        this.isTicking = true;
+        try {
+          await this.stepLiveSolana();
+        } finally {
+          this.isTicking = false;
+        }
+      }
+      this.emit();
+    }, 1000);
+  }
+
+  toggleRun() {
+    this.state.running = !this.state.running;
+    this.emit();
+  }
+
+  manualClose() {
+    if (this.state.openPosition) {
+      this.closeOpenPosition('manual close by operator');
+      this.emit();
+    }
+  }
+
+  reset() {
+    this.seenMints.clear();
+    this.state = this.createInitialState();
+    this.emit();
+    this.stepLiveSolana().then(() => this.emit());
+  }
+}

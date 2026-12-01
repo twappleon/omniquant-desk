@@ -20,12 +20,17 @@
           Grok Bot Brain &bull; overnight &bull; six agents &bull; log first
         </div>
         <div class="titlebar-actions">
-          <div class="speed-group" role="group" aria-label="Simulation speed">
+          <div class="mode-group" role="group" aria-label="Engine mode">
+            <button class="mode-btn active" data-mode="LIVE">SOLANA LIVE</button>
+            <button class="mode-btn" data-mode="SIM">DEMO SIM</button>
+          </div>
+          <div class="speed-group" id="speed-group" role="group" aria-label="Simulation speed">
             <button class="speed-btn active" data-speed="1">1x</button>
             <button class="speed-btn" data-speed="2">2x</button>
             <button class="speed-btn" data-speed="4">4x</button>
           </div>
-          <button id="reset-btn" class="ghost-btn" title="Reset overnight session">Reset</button>
+          <button id="close-pos-btn" class="ghost-btn warn-btn" style="display:none;" title="Close open paper position">Close Pos</button>
+          <button id="reset-btn" class="ghost-btn" title="Reset session">Reset</button>
         </div>
       </header>
 
@@ -226,6 +231,7 @@
               <span class="card-title">LOG</span>
               <div class="log-filters" id="log-filters">
                 <button class="filter-chip active" data-filter="ALL">ALL</button>
+                <button class="filter-chip" data-filter="ENTER">ENTER</button>
                 <button class="filter-chip" data-filter="EXIT">EXIT</button>
                 <button class="filter-chip" data-filter="FILTERED">FILTERED</button>
                 <button class="filter-chip" data-filter="SKIP">SKIP</button>

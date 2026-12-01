@@ -1,10 +1,12 @@
 import { AGENT_DEFS, createInitialState, stepSimulation } from './engine.js';
 
+let mode = 'LIVE'; // 'LIVE' (Solana SSE) | 'SIM' (Local Demo)
 let state = createInitialState();
+let selectedAgentId = 'executor';
 let logFilter = 'ALL';
 let timerId = null;
+let eventSource = null;
 
-// DOM refs
 const els = {
   toggleRunBtn: document.getElementById('toggle-run-btn'),
   runIcon: document.getElementById('run-icon'),
@@ -29,6 +31,7 @@ const els = {
   miniSizerSub: document.getElementById('mini-sizer-sub'),
   miniLogger: document.getElementById('mini-logger'),
   miniEquity: document.getElementById('mini-equity'),
+  tradeStatusPill: document.getElementById('trade-status-pill'),
   tradeSymbol: document.getElementById('trade-symbol'),
   tradePnl: document.getElementById('trade-pnl'),
   tradeEntry: document.getElementById('trade-entry'),
@@ -46,6 +49,8 @@ const els = {
   logTable: document.getElementById('log-table'),
   logFilters: document.getElementById('log-filters'),
   resetBtn: document.getElementById('reset-btn'),
+  closePosBtn: document.getElementById('close-pos-btn'),
+  speedGroup: document.getElementById('speed-group'),
 };
 
 function fmtUsd(val) {
@@ -62,6 +67,12 @@ function fmtSignedUsd(val) {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+function fmtPrice(val) {
+  if (!val) return '0.00000';
+  if (val < 0.001) return val.toExponential(3);
+  return val.toFixed(5);
 }
 
 function fmtElapsed(sec) {
@@ -87,7 +98,7 @@ function getAgentLiveNote(id) {
 function renderAgents() {
   els.agentsList.innerHTML = AGENT_DEFS.map((ag) => {
     const isActiveStage = state.activeStage === ag.id;
-    const isSelected = state.selectedAgentId === ag.id;
+    const isSelected = selectedAgentId === ag.id;
     const badgeStyle = `color:${ag.color};background:${ag.bg};border-color:${ag.border};`;
     return `
       <div class="agent-card ${isActiveStage ? 'active-stage' : ''} ${isSelected ? 'selected' : ''}" data-agent-id="${ag.id}">
@@ -107,7 +118,7 @@ function renderAgents() {
 
 function renderPipeline() {
   els.checkedCount.textContent = `checked ${state.checkedCount}`;
-  els.tokenStrip.innerHTML = state.scannedTokens
+  els.tokenStrip.innerHTML = (state.scannedTokens || [])
     .map(
       (t) => `
       <div class="token-chip ${t.status}">
@@ -139,18 +150,12 @@ function renderPipeline() {
   els.rugNodeSub.textContent = `${rugStatus} ${sourceSymbol} (${rugDetail})`;
   els.execNodeSub.textContent = execStatus;
   els.execNodeSub.className = `node-sub pill-flat ${execStatus.startsWith('OPEN') ? 'open' : ''}`;
-
-  if (passToExec) {
-    els.pathRugExec.classList.add('active');
-  } else {
-    els.pathRugExec.classList.remove('active');
-  }
+  els.pathRugExec.classList.toggle('active', Boolean(passToExec));
 }
 
 function renderLogs() {
-  // Terminal feed (latest 6 lines)
   els.terminalLines.textContent = `${state.logLineCount} lines`;
-  els.terminalFeed.innerHTML = state.logs
+  els.terminalFeed.innerHTML = (state.logs || [])
     .slice(0, 6)
     .map(
       (l) => `
@@ -167,11 +172,10 @@ function renderLogs() {
     )
     .join('');
 
-  // Bottom full log table
   const filtered =
     logFilter === 'ALL' ? state.logs : state.logs.filter((l) => l.type === logFilter);
 
-  els.logTable.innerHTML = filtered
+  els.logTable.innerHTML = (filtered || [])
     .map((l) => {
       const outcomeCls = l.pnl > 0 ? 'text-green' : l.pnl < 0 ? 'text-red' : 'card-meta';
       return `
@@ -190,12 +194,13 @@ function renderLogs() {
 }
 
 function render() {
-  // Top hero
   els.toggleRunBtn.classList.toggle('running', state.running);
   els.runIcon.className = state.running ? 'icon-pause' : 'icon-play';
   els.runIcon.innerHTML = state.running ? '<span></span><span></span>' : '';
   els.statusDot.classList.toggle('paused', !state.running);
-  els.statusText.textContent = state.running ? 'running' : 'paused';
+  els.statusText.textContent = mode === 'LIVE'
+    ? (state.running ? `live solana • ${state.apiStatus || 'connected'}` : 'paused')
+    : (state.running ? 'demo sim' : 'paused');
   els.elapsedClock.textContent = fmtElapsed(state.elapsedSeconds);
 
   els.kpiBalance.textContent = fmtUsd(state.balance);
@@ -203,10 +208,12 @@ function render() {
   els.kpiWins.textContent = String(state.wins);
   els.kpiLosses.textContent = String(state.losses);
 
+  els.closePosBtn.style.display = mode === 'LIVE' && state.openPosition ? 'inline-block' : 'none';
+  els.speedGroup.style.display = mode === 'SIM' ? 'inline-flex' : 'none';
+
   renderAgents();
   renderPipeline();
 
-  // Mini KPIs
   els.miniFiltered.textContent = String(state.filteredCount);
   els.miniSkipped.textContent = `+ ${state.skippedCount} skipped`;
   els.miniSizer.textContent = `${state.sizerPct}% eq`;
@@ -215,63 +222,132 @@ function render() {
   els.miniEquity.textContent = fmtSignedUsd(state.lastClosePnl);
   els.miniEquity.className = `mini-kpi-val ${state.lastClosePnl >= 0 ? 'text-green' : 'text-red'}`;
 
-  // Featured trade
   const tr = state.featuredTrade;
+  els.tradeStatusPill.textContent = tr.status;
   els.tradeSymbol.textContent = tr.symbol;
   els.tradePnl.textContent = fmtSignedUsd(tr.pnl);
   els.tradePnl.className = `trade-pnl ${tr.pnl >= 0 ? 'text-green' : 'text-red'}`;
-  els.tradeEntry.textContent = tr.entry.toFixed(5);
-  els.tradeExit.textContent = tr.exit.toFixed(5);
+  els.tradeEntry.textContent = fmtPrice(tr.entry);
+  els.tradeExit.textContent = fmtPrice(tr.exit);
   els.tradeSlip.textContent = tr.slip;
   els.tradeSize.textContent = tr.size;
   els.tradeReason.textContent = tr.reason;
   els.tradeExitReason.textContent = tr.exitReason;
 
-  // Result bar
   els.resultStart.textContent = fmtUsd(state.startBalance);
   els.resultNow.textContent = fmtUsd(state.balance);
   els.resultWl.textContent = `${state.wins} W / ${state.losses} L`;
-  const pct = Math.min(96, Math.max(12, (state.balance / 2000) * 100));
+  const pct = Math.min(96, Math.max(12, (state.balance / Math.max(state.startBalance * 2, 2000)) * 100));
   els.barNow.style.width = `${pct.toFixed(1)}%`;
 
   renderLogs();
 }
 
-function restartLoop() {
-  if (timerId) clearInterval(timerId);
-  const intervalMs = Math.round(1000 / state.speed);
+function stopLocalSim() {
+  if (timerId) {
+    clearInterval(timerId);
+    timerId = null;
+  }
+}
+
+function stopSse() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
+function startLiveSse() {
+  stopLocalSim();
+  stopSse();
+  eventSource = new EventSource('/api/stream');
+  eventSource.onmessage = (ev) => {
+    if (mode !== 'LIVE') return;
+    state = JSON.parse(ev.data);
+    render();
+  };
+  eventSource.onerror = () => {
+    if (mode === 'LIVE') {
+      state.apiStatus = 'reconnecting SSE...';
+      render();
+    }
+  };
+}
+
+function startLocalSim() {
+  stopSse();
+  stopLocalSim();
+  state = createInitialState();
+  render();
+  const intervalMs = Math.round(1000 / (state.speed || 1));
   timerId = setInterval(() => {
     state = stepSimulation(state);
     render();
   }, intervalMs);
 }
 
+async function sendControl(action) {
+  await fetch('/api/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  });
+}
+
 // Event listeners
 els.toggleRunBtn.addEventListener('click', () => {
-  state.running = !state.running;
-  render();
+  if (mode === 'LIVE') {
+    sendControl('toggle');
+  } else {
+    state.running = !state.running;
+    render();
+  }
 });
 
 els.resetBtn.addEventListener('click', () => {
-  const speed = state.speed;
-  state = createInitialState();
-  state.speed = speed;
-  render();
+  if (mode === 'LIVE') {
+    sendControl('reset');
+  } else {
+    const speed = state.speed;
+    state = createInitialState();
+    state.speed = speed;
+    render();
+  }
+});
+
+els.closePosBtn.addEventListener('click', () => {
+  if (mode === 'LIVE') sendControl('close_position');
+});
+
+document.querySelectorAll('.mode-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.mode-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    mode = btn.dataset.mode;
+    if (mode === 'LIVE') startLiveSse();
+    else startLocalSim();
+  });
 });
 
 document.querySelectorAll('.speed-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
+    if (mode !== 'SIM') return;
     document.querySelectorAll('.speed-btn').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     state.speed = Number(btn.dataset.speed) || 1;
-    restartLoop();
+    stopLocalSim();
+    const intervalMs = Math.round(1000 / state.speed);
+    timerId = setInterval(() => {
+      state = stepSimulation(state);
+      render();
+    }, intervalMs);
   });
 });
 
 els.agentsList.addEventListener('click', (e) => {
   const card = e.target.closest('.agent-card');
   if (!card) return;
-  state.selectedAgentId = card.dataset.agentId;
+  selectedAgentId = card.dataset.agentId;
   renderAgents();
 });
 
@@ -284,6 +360,5 @@ els.logFilters.addEventListener('click', (e) => {
   renderLogs();
 });
 
-// Boot
-render();
-restartLoop();
+// Boot in LIVE Solana Paper mode
+startLiveSse();
