@@ -1,5 +1,9 @@
 # OmniQuantAI — Grok Bot Brain
 
+![OmniQuantAI — Grok Bot Brain](./demo/screenshot.png)
+
+> 🎥 Demo video: [omniquant-demo.mp4](./demo/omniquant-demo.mp4)
+
 An interactive, multi-agent AI crypto trading desk dashboard featuring both **Live Solana DEX Monitoring (Paper Trading)** and **Demo Simulation** modes:
 
 `SCANNER` → `RUG CHECK` → `SIZER` → `EXECUTOR` → `LOGGER` → `EQUITY` → `YOU`
