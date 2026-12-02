@@ -1,37 +1,55 @@
-# OmniQuantAI — Solana 實盤自動下單前置準備與升級步驟
+# OmniQuantAI — Solana 真實資金上線完整流程與前置準備
 
-本文件說明如何將目前的 **Paper Trading（模擬盤）** 安全地升級為 **Solana DEX（Jupiter）實盤自動下單**。
-
----
-
-## 第一步：準備獨立的機器人專用錢包（Burner Wallet）
-
-1. 在 Phantom / Solflare 建立一個**全新的專用子錢包**（切勿使用主力錢包或存放大額資產的錢包）。
-2. 僅轉入**可承受全損的測試資金**（建議 `0.2 ~ 0.5 SOL`）。
-3. 錢包內務必額外預留至少 `0.05 SOL` 作為手續費（Gas）、Priority Fee 與建立 Token Account 的租金（Rent）。
-4. 匯出該錢包的 Base58 私鑰，後續將填入本地 `.env`（專案中的 `.gitignore` 已排除 `.env`，**切勿將私鑰寫進程式碼或推上 GitHub**）。
+本文件提供從 **Paper Trading（模擬盤）** 安全升級至 **Solana DEX（Jupiter）真實資金自動下單** 的完整步驟。
 
 ---
 
-## 第二步：申請專用的 Solana Mainnet RPC
+## 第 0 步：先通過模擬盤驗證（上真錢前必看）
 
-公開節點（`https://api.mainnet-beta.solana.com`）容易遇到 `429 Too Many Requests` 限流且確認速度慢。  
-建議至以下任一服務申請免費方案並取得專屬 Mainnet RPC URL：
+在投入任何真實資金前，請先讓系統以 `SOLANA LIVE`（Paper Mode）持續運行至少 **24 小時（或累積 20～30 筆以上不同代幣的已平倉紀錄）**，並確認 [night.log](./night.log)：
 
-- **Helius**：`https://mainnet.helius-rpc.com/?api-key=YOUR_API_KEY`
-- **QuickNode**：專屬 Solana Mainnet Endpoint
+- 扣除雙邊預估滑點與手續費後，淨損益仍維持正報酬
+- 勝率與最大回撤在可承受範圍內
+- `RUG CHECK`、保本停損（`+5%` 觸發 `+1%` 保本）、45 分鐘時間停損均正常運作
 
 ---
 
-## 第三步：建立本地 `.env` 設定檔
+## 第 1 步：建立「機器人專用小額錢包」（約 2 分鐘）
 
-複製專案內的 `.env.example` 為 `.env`，並填入以下參數與硬性風控上限：
+1. 打開 **Phantom**（或 Solflare）錢包。
+2. 點左上角帳號名稱 → **新增帳號（Add / Create New Account）**，可命名為 `OmniQuant Bot`。
+   - ⚠️ **切勿使用主力錢包**或存放大額資產的帳號。
+3. 從主錢包或交易所轉入 **可承受全損的測試資金**：建議 **`0.25 ~ 0.5 SOL`**（其中至少預留 `0.05 SOL` 作為鏈上手續費、Priority Fee 與建立 Token Account 租金）。
+4. 切換到該專用帳號 → 設定 → **顯示私鑰（Show Private Key）**，複製 Base58 私鑰備用。
+   - ⚠️ **絕對不要**將私鑰貼到公開聊天室、截圖或提交至 GitHub。
+
+---
+
+## 第 2 步：申請免費的專用 Solana Mainnet RPC（約 2 分鐘）
+
+公開節點（`https://api.mainnet-beta.solana.com`）容易遇上 `429 Too Many Requests` 限流且確認慢，實盤必須使用專用 RPC：
+
+1. 前往 **Helius**（https://www.helius.dev/）或 **QuickNode** 免費註冊帳號。
+2. 登入後在 Dashboard 找到 **RPCs / API Keys**。
+3. 複製你的 **Solana Mainnet RPC URL**（格式範例：`https://mainnet.helius-rpc.com/?api-key=YOUR_API_KEY`）。
+
+---
+
+## 第 3 步：建立並填寫本地 `.env` 設定檔
+
+在專案根目錄複製 `.env.example` 為 `.env`：
+
+```bash
+cp .env.example .env
+```
+
+用編輯器打開本地 `.env`，填入你的私鑰、RPC URL 與硬性風控上限（`.gitignore` 已自動忽略 `.env`，不會被推上 GitHub）：
 
 ```env
-# 實盤總開關：確認要啟用真錢自動下單時才改為 true
+# 實盤總開關：確認完成測試要跑真錢時才改為 true
 LIVE_TRADING=false
 
-# 專用錢包 Base58 私鑰（請勿外洩或提交至 Git）
+# 專用錢包 Base58 私鑰
 SOLANA_PRIVATE_KEY=YOUR_BASE58_PRIVATE_KEY
 
 # 專用 Solana Mainnet RPC URL
@@ -46,9 +64,9 @@ MAX_PRIORITY_FEE_SOL=0.0005
 
 ---
 
-## 第四步：安裝 Solana 官方簽章套件
+## 第 4 步：安裝 Solana 官方交易簽章套件
 
-目前系統（模擬盤）為零依賴；啟用實盤簽章需於專案目錄安裝：
+目前模擬盤為零依賴；啟用實盤鏈上簽章需安裝官方 SDK：
 
 ```bash
 npm install @solana/web3.js bs58 dotenv
@@ -56,22 +74,21 @@ npm install @solana/web3.js bs58 dotenv
 
 ---
 
-## 第五步：接線實盤執行流程（於 `backend/solanaDesk.mjs`）
+## 第 5 步：實盤執行流程與安全熔斷機制
 
-實盤模式下，`EXECUTOR` 會依下列安全順序執行：
+啟用 `LIVE_TRADING=true` 後，`EXECUTOR` 會依下列順序執行：
 
-1. **檢查總開關與熔斷狀態**：確認 `LIVE_TRADING=true`，且當日虧損未達 `MAX_DAILY_LOSS_PCT`。
-2. **取得 Jupiter 報價**：呼叫 `https://lite-api.jup.ag/swap/v1/quote`，確認預估滑點未超過 `MAX_SLIPPAGE_BPS`（預設 `200` = `2.0%`）。
-3. **取得簽章交易**：呼叫 `https://lite-api.jup.ag/swap/v1/swap` 取得 Base64 編碼的 `VersionedTransaction`。
-4. **本地私鑰簽章並送鏈**：使用 `@solana/web3.js` 反序列化交易、以 `Keypair` 簽章，透過 `SOLANA_RPC_URL` 執行 `sendRawTransaction` 與 `confirmTransaction`。
-5. **監控與平倉**：持續追蹤價格，觸發止盈（`+15%`）、移動停利或止損（`-8%`）時，同樣透過 Jupiter Swap 賣回 `SOL` 並將完整交易簽章（Tx Signature）寫入 `night.log`。
+1. **熔斷檢查**：確認當日累計虧損未超過 `MAX_DAILY_LOSS_PCT`（預設 `15%`），否則自動暫停系統。
+2. **Jupiter 報價檢查**：呼叫 `https://lite-api.jup.ag/swap/v1/quote`，確認滑點不超過 `MAX_SLIPPAGE_BPS`（預設 `200` = `2.0%`），且下單金額不超過 `MAX_TRADE_SOL`。
+3. **取得並簽章交易**：呼叫 `https://lite-api.jup.ag/swap/v1/swap` 取得 Base64 `VersionedTransaction`，在本地用 `SOLANA_PRIVATE_KEY` 簽章。
+4. **送鏈確認與監控**：透過 `SOLANA_RPC_URL` 送出並確認上鏈，持續監控價格並依 **+15% 止盈 / +5% 啟動 +1% 保本停損 / 45 分鐘時間停損 / -8% 停損** 自動賣回 `SOL`，將完整交易簽章（Tx Signature）寫入 `night.log`。
 
 ---
 
-## 上線前檢查清單
+## 上線前最終檢查清單
 
-- [ ] 已先觀察 `night.log` 模擬盤表現與實際滑點
-- [ ] 已使用獨立小額測試錢包（非主錢包）
-- [ ] `.env` 檔案未出現在 `git status` 中
+- [ ] 模擬盤已穩定跑過 24 小時（20～30 筆以上已平倉紀錄）且扣成本後為正報酬
+- [ ] 已使用獨立小額測試錢包（`0.25 ~ 0.5 SOL`，非主力錢包）
+- [ ] 已申請專用 Helius / QuickNode Mainnet RPC URL
+- [ ] `.env` 已正確填寫且確認 `git status` 未追蹤 `.env`
 - [ ] 已設定 `MAX_TRADE_SOL` 與 `MAX_DAILY_LOSS_PCT` 熔斷上限
-- [ ] 已取得穩定專用 Solana RPC URL
