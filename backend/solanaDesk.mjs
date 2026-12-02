@@ -170,6 +170,11 @@ export class SolanaDeskEngine {
     if (chg5m < -3.0) {
       return { ok: false, type: 'SKIP', reason: `5m momentum ${chg5m.toFixed(1)}% < -3.0% (no knife-catching)` };
     }
+    const buys5m = Number(pair.txns?.m5?.buys || 0);
+    const sells5m = Number(pair.txns?.m5?.sells || 0);
+    if (buys5m < 3 || buys5m < sells5m * 1.2) {
+      return { ok: false, type: 'SKIP', reason: `weak buy pressure (5m ${buys5m}B/${sells5m}S < 1.2x)` };
+    }
 
     // Query RugCheck.xyz public summary
     try {
@@ -244,6 +249,11 @@ export class SolanaDeskEngine {
       const heldMinutes = (Date.now() - pos.openedAt) / 60000;
       const unrealizedPnl = Number((pos.sizeUsd * pctChange).toFixed(2));
 
+      // Dynamic breakeven floor that actually covers round-trip slippage + fee
+      const slipRate = Math.min(0.04, (parseFloat(pos.slip) || 0.85) / 100);
+      const breakevenFloor = Math.max(0.015, slipRate * 2 + 0.005);
+      const breakevenArm = breakevenFloor + 0.025;
+
       this.state.executorStatus = `OPEN ${pos.symbol}`;
       this.state.executorNote = `${pos.symbol} ${pctChange >= 0 ? '+' : ''}${(pctChange * 100).toFixed(2)}%`;
       this.state.featuredTrade = {
@@ -257,16 +267,18 @@ export class SolanaDeskEngine {
         reason: pos.reason,
         exitReason: maxPctChange >= 0.06
           ? 'trailing stop armed (-3% from peak / TP +11%)'
-          : maxPctChange >= 0.035
-            ? 'breakeven armed (+0.8% floor / TP +11%)'
+          : maxPctChange >= breakevenArm
+            ? `breakeven armed (+${(breakevenFloor * 100).toFixed(1)}% floor / TP +11%)`
             : 'monitoring live price (TP +11% / SL -8% / 45m)',
       };
 
-      // Check Take-Profit (+11%), Trailing Stop (-3% after +6%), Breakeven (+0.8% after +3.5%), Time Stop (45m), or Stop-Loss (-8%)
+      // Check Take-Profit (+11%), Trailing Stop (-3% after +6%), Dynamic Breakeven, Time Stop (45m), or Stop-Loss (-8%)
       let closeReason = null;
       if (pctChange >= 0.11) closeReason = 'take-profit +11% hit';
       else if (maxPctChange >= 0.06 && drawdownFromHigh <= -0.03) closeReason = 'trailing stop -3% hit';
-      else if (maxPctChange >= 0.035 && pctChange <= 0.008) closeReason = 'breakeven stop +0.8% hit';
+      else if (maxPctChange >= breakevenArm && pctChange <= breakevenFloor) {
+        closeReason = `breakeven stop +${(breakevenFloor * 100).toFixed(1)}% hit`;
+      }
       else if (heldMinutes >= 45 && pctChange < 0.04) closeReason = 'time-stop 45m stale exit';
       else if (pctChange <= -0.08) closeReason = 'stop-loss -8% hit';
 
