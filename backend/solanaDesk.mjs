@@ -255,16 +255,18 @@ export class SolanaDeskEngine {
         slip: pos.slip,
         size: `${pos.sizePct}% of equity`,
         reason: pos.reason,
-        exitReason: maxPctChange >= 0.05
-          ? 'breakeven armed (+1% floor / TP +15%)'
-          : 'monitoring live price (TP +15% / SL -8% / 45m)',
+        exitReason: maxPctChange >= 0.06
+          ? 'trailing stop armed (-3% from peak / TP +11%)'
+          : maxPctChange >= 0.035
+            ? 'breakeven armed (+0.8% floor / TP +11%)'
+            : 'monitoring live price (TP +11% / SL -8% / 45m)',
       };
 
-      // Check Take-Profit (+15%), Trailing Stop (-6% after +8%), Breakeven (+1% after +5%), Time Stop (45m), or Stop-Loss (-8%)
+      // Check Take-Profit (+11%), Trailing Stop (-3% after +6%), Breakeven (+0.8% after +3.5%), Time Stop (45m), or Stop-Loss (-8%)
       let closeReason = null;
-      if (pctChange >= 0.15) closeReason = 'take-profit +15% hit';
-      else if (maxPctChange >= 0.08 && drawdownFromHigh <= -0.06) closeReason = 'trailing stop hit';
-      else if (maxPctChange >= 0.05 && pctChange <= 0.01) closeReason = 'breakeven stop +1% hit';
+      if (pctChange >= 0.11) closeReason = 'take-profit +11% hit';
+      else if (maxPctChange >= 0.06 && drawdownFromHigh <= -0.03) closeReason = 'trailing stop -3% hit';
+      else if (maxPctChange >= 0.035 && pctChange <= 0.008) closeReason = 'breakeven stop +0.8% hit';
       else if (heldMinutes >= 45 && pctChange < 0.04) closeReason = 'time-stop 45m stale exit';
       else if (pctChange <= -0.08) closeReason = 'stop-loss -8% hit';
 
@@ -508,7 +510,7 @@ export class SolanaDeskEngine {
         slip: slipStr,
         size: `${sizePct}% of equity`,
         reason,
-        exitReason: 'monitoring live price (TP +15% / SL -8% / 45m)',
+        exitReason: 'monitoring live price (TP +11% / SL -8% / 45m)',
       };
       this.appendLog('ENTER', symbol, reason, entryOutcome, 0);
     } catch (err) {
