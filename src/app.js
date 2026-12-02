@@ -199,7 +199,9 @@ function render() {
   els.runIcon.innerHTML = state.running ? '<span></span><span></span>' : '';
   els.statusDot.classList.toggle('paused', !state.running);
   els.statusText.textContent = mode === 'LIVE'
-    ? (state.running ? `live solana • ${state.apiStatus || 'connected'}` : 'paused')
+    ? (state.running
+        ? `${state.liveConfig?.liveEnabled ? 'LIVE REAL SOL' : 'paper (live-ready)'} • ${state.apiStatus || 'connected'}`
+        : 'paused')
     : (state.running ? 'demo sim' : 'paused');
   els.elapsedClock.textContent = fmtElapsed(state.elapsedSeconds);
 

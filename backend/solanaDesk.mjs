@@ -1,8 +1,6 @@
 import fs from 'node:fs';
-import path from 'node:path';
-
-const SOL_MINT = 'So11111111111111111111111111111111111111112';
-const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+import { LAMPORTS_PER_SOL } from '@solana/web3.js';
+import { LiveSolanaExecutor, SOL_MINT } from './liveExecutor.mjs';
 
 export class SolanaDeskEngine {
   constructor(logFilePath) {
@@ -10,7 +8,8 @@ export class SolanaDeskEngine {
     this.listeners = new Set();
     this.seenMints = new Set();
     this.cooldowns = new Map(); // mint -> timestamp when eligible again
-    this.mode = 'LIVE_SOLANA_PAPER'; // 'LIVE_SOLANA_PAPER' | 'SIMULATION'
+    this.liveExecutor = new LiveSolanaExecutor();
+    this.mode = this.liveExecutor.isLive() ? 'LIVE_SOLANA_REAL' : 'LIVE_SOLANA_PAPER';
     this.running = true;
     this.lastApiStatus = 'initializing';
     this.state = this.createInitialState();
@@ -19,8 +18,10 @@ export class SolanaDeskEngine {
   }
 
   createInitialState() {
+    const liveSummary = this.liveExecutor.getSummary();
     return {
       mode: this.mode,
+      liveConfig: liveSummary,
       running: true,
       apiStatus: 'connecting',
       elapsedSeconds: 0,
@@ -268,14 +269,14 @@ export class SolanaDeskEngine {
       else if (pctChange <= -0.08) closeReason = 'stop-loss -8% hit';
 
       if (closeReason) {
-        this.closeOpenPosition(closeReason, livePrice);
+        await this.closeOpenPosition(closeReason, livePrice);
       }
     } catch {
       // Keep position open on transient fetch failure
     }
   }
 
-  closeOpenPosition(exitReason, exitPrice = null) {
+  async closeOpenPosition(exitReason, exitPrice = null) {
     const pos = this.state.openPosition;
     if (!pos) return;
 
@@ -285,7 +286,28 @@ export class SolanaDeskEngine {
     // Deduct realistic round-trip slippage (entry + exit) and ~$0.15 Solana gas/priority fee
     const slipRate = Math.min(0.04, (parseFloat(pos.slip) || 0.85) / 100);
     const roundTripCost = pos.sizeUsd * (slipRate * 2) + 0.15;
-    const pnl = Number((grossPnl - roundTripCost).toFixed(2));
+    let pnl = Number((grossPnl - roundTripCost).toFixed(2));
+    let txNote = `net after $${roundTripCost.toFixed(2)} cost`;
+
+    // Execute real on-chain sell back to SOL when LIVE_TRADING=true
+    if (pos.isLive && this.liveExecutor.isLive() && pos.tokenAmountRaw > 0) {
+      try {
+        const swap = await this.liveExecutor.executeSwap({
+          inputMint: pos.mint,
+          outputMint: SOL_MINT,
+          amountRaw: pos.tokenAmountRaw,
+        });
+        const solOut = swap.outAmount / LAMPORTS_PER_SOL;
+        const deltaSol = solOut - pos.solSpent;
+        this.liveExecutor.recordTradePnlSol(deltaSol);
+        this.state.liveConfig = this.liveExecutor.getSummary();
+        txNote = `tx:${swap.txSignature.slice(0, 10)}... (${deltaSol >= 0 ? '+' : ''}${deltaSol.toFixed(4)} SOL)`;
+      } catch (err) {
+        this.appendLog('SKIP', pos.symbol, `LIVE SELL FAILED: ${err.message}`, 'manual check needed', 0);
+        this.state.running = false;
+        return;
+      }
+    }
 
     // Apply 30-minute cooldown so we do not repeatedly churn the same token
     this.cooldowns.set(pos.mint, Date.now() + 30 * 60 * 1000);
@@ -305,15 +327,20 @@ export class SolanaDeskEngine {
       slip: pos.slip,
       size: `${pos.sizePct}% of equity`,
       reason: pos.reason,
-      exitReason: `${exitReason} (net after $${roundTripCost.toFixed(2)} slip+fee)`,
+      exitReason: `${exitReason} (${txNote})`,
     };
 
     const outcome = `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`;
-    this.appendLog('EXIT', pos.symbol, `${exitReason} (net after $${roundTripCost.toFixed(2)} cost)`, outcome, pnl);
+    this.appendLog('EXIT', pos.symbol, `${exitReason} (${txNote})`, outcome, pnl);
+
+    if (this.liveExecutor.killSwitchTripped) {
+      this.state.running = false;
+      this.appendLog('FILTERED', 'SYSTEM', `DAILY LOSS KILL-SWITCH (${this.liveExecutor.maxDailyLossPct}%)`, 'paused', 0);
+    }
 
     this.state.openPosition = null;
     this.state.executorStatus = 'FLAT';
-    this.state.executorNote = 'flat • paper mode';
+    this.state.executorNote = this.liveExecutor.isLive() ? 'flat • LIVE REAL' : 'flat • paper mode';
     this.state.sizerPct = 0;
     this.state.sizerStatus = 'waiting';
     this.state.activeStage = 'equity';
@@ -416,6 +443,32 @@ export class SolanaDeskEngine {
       if (!entryPrice || Number.isNaN(entryPrice)) return;
 
       const reason = `Solana ${rug.detail} • 5m ${Number(candidate.priceChange?.m5 || 0).toFixed(1)}%`;
+
+      // Real-money Jupiter Swap execution when LIVE_TRADING=true
+      let isLiveTrade = false;
+      let tokenAmountRaw = 0;
+      let solSpent = 0;
+      let entryOutcome = `paper $${sizeUsd.toFixed(2)}`;
+
+      if (this.liveExecutor.isLive()) {
+        const walletSol = await this.liveExecutor.getSolBalance();
+        const tradeSol = Math.min(this.liveExecutor.maxTradeSol, Math.max(0.01, (walletSol || 0) * (sizePct / 100)));
+        if (!walletSol || walletSol < tradeSol + 0.05) {
+          this.appendLog('SKIP', symbol, `insufficient SOL (${(walletSol || 0).toFixed(3)} SOL, need ${(tradeSol + 0.05).toFixed(3)})`, 'not traded', 0);
+          return;
+        }
+        const lamportsIn = Math.round(tradeSol * LAMPORTS_PER_SOL);
+        const swap = await this.liveExecutor.executeSwap({
+          inputMint: SOL_MINT,
+          outputMint: mint,
+          amountRaw: lamportsIn,
+        });
+        isLiveTrade = true;
+        tokenAmountRaw = swap.outAmount;
+        solSpent = tradeSol;
+        entryOutcome = `LIVE ${tradeSol.toFixed(3)} SOL • tx:${swap.txSignature.slice(0, 8)}...`;
+      }
+
       this.state.openPosition = {
         mint,
         symbol,
@@ -427,12 +480,15 @@ export class SolanaDeskEngine {
         sizePct,
         slip: slipStr,
         reason,
+        isLive: isLiveTrade,
+        tokenAmountRaw,
+        solSpent,
         openedAt: Date.now(),
       };
 
       this.state.activeStage = 'executor';
       this.state.executorStatus = `OPEN ${symbol}`;
-      this.state.executorNote = `paper long ${symbol}`;
+      this.state.executorNote = isLiveTrade ? `LIVE long ${symbol}` : `paper long ${symbol}`;
       this.state.scannedTokens = this.state.scannedTokens.map((c, idx) =>
         idx === 0 ? { ...c, status: 'passed' } : c
       );
@@ -452,9 +508,9 @@ export class SolanaDeskEngine {
         slip: slipStr,
         size: `${sizePct}% of equity`,
         reason,
-        exitReason: 'monitoring live price (TP +15% / SL -8%)',
+        exitReason: 'monitoring live price (TP +15% / SL -8% / 45m)',
       };
-      this.appendLog('ENTER', symbol, reason, `paper $${sizeUsd.toFixed(2)}`, 0);
+      this.appendLog('ENTER', symbol, reason, entryOutcome, 0);
     } catch (err) {
       this.state.apiStatus = `API retry (${err.message})`;
       this.state.scannerNext = `retrying Solana feed: ${err.message}`;
