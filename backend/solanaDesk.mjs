@@ -9,6 +9,7 @@ export class SolanaDeskEngine {
     this.logFilePath = logFilePath;
     this.listeners = new Set();
     this.seenMints = new Set();
+    this.cooldowns = new Map(); // mint -> timestamp when eligible again
     this.mode = 'LIVE_SOLANA_PAPER'; // 'LIVE_SOLANA_PAPER' | 'SIMULATION'
     this.running = true;
     this.lastApiStatus = 'initializing';
@@ -115,13 +116,19 @@ export class SolanaDeskEngine {
   }
 
   async scanSolanaPairs() {
-    // 1. Fetch latest boosted/active tokens on DEX Screener
-    const boosts = await this.fetchJson('https://api.dexscreener.com/token-boosts/latest/v1');
-    const solMints = (Array.isArray(boosts) ? boosts : [])
+    // 1. Fetch latest boosted + profiled tokens on DEX Screener for broader Solana coverage
+    const [boostsRes, profilesRes] = await Promise.allSettled([
+      this.fetchJson('https://api.dexscreener.com/token-boosts/latest/v1'),
+      this.fetchJson('https://api.dexscreener.com/token-profiles/latest/v1'),
+    ]);
+    const boosts = boostsRes.status === 'fulfilled' && Array.isArray(boostsRes.value) ? boostsRes.value : [];
+    const profiles = profilesRes.status === 'fulfilled' && Array.isArray(profilesRes.value) ? profilesRes.value : [];
+
+    const solMints = [...boosts, ...profiles]
       .filter((b) => b.chainId === 'solana' && b.tokenAddress)
       .map((b) => b.tokenAddress);
 
-    const uniqueMints = [...new Set(solMints)].slice(0, 12);
+    const uniqueMints = [...new Set(solMints)].slice(0, 20);
     if (uniqueMints.length === 0) return [];
 
     // 2. Fetch live pair metrics for those Solana tokens
@@ -147,12 +154,16 @@ export class SolanaDeskEngine {
     const liqUsd = Number(pair.liquidity?.usd || 0);
     const vol5m = Number(pair.volume?.m5 || 0);
     const vol1h = Number(pair.volume?.h1 || 0);
+    const chg5m = Number(pair.priceChange?.m5 || 0);
 
     if (liqUsd < 20000) {
       return { ok: false, type: 'SKIP', reason: `liquidity $${Math.round(liqUsd).toLocaleString()} < $20k floor` };
     }
     if (vol1h < 10000 && vol5m < 2500) {
       return { ok: false, type: 'SKIP', reason: `low volume (5m $${Math.round(vol5m)})` };
+    }
+    if (chg5m < -3.0) {
+      return { ok: false, type: 'SKIP', reason: `5m momentum ${chg5m.toFixed(1)}% < -3.0% (no knife-catching)` };
     }
 
     // Query RugCheck.xyz public summary
@@ -165,8 +176,8 @@ export class SolanaDeskEngine {
       if (dangerRisk) {
         return { ok: false, type: 'FILTERED', reason: `RugCheck: ${dangerRisk.name || dangerRisk.description}` };
       }
-      if (score > 2500) {
-        return { ok: false, type: 'FILTERED', reason: `RugCheck risk score ${score} > 2500` };
+      if (score > 500) {
+        return { ok: false, type: 'FILTERED', reason: `RugCheck risk score ${score} > 500 cap` };
       }
       return {
         ok: true,
@@ -260,7 +271,14 @@ export class SolanaDeskEngine {
 
     const finalPrice = exitPrice ?? pos.currentPrice;
     const pctChange = (finalPrice - pos.entryPrice) / pos.entryPrice;
-    const pnl = Number((pos.sizeUsd * pctChange).toFixed(2));
+    const grossPnl = pos.sizeUsd * pctChange;
+    // Deduct realistic round-trip slippage (entry + exit) and ~$0.15 Solana gas/priority fee
+    const slipRate = Math.min(0.04, (parseFloat(pos.slip) || 0.85) / 100);
+    const roundTripCost = pos.sizeUsd * (slipRate * 2) + 0.15;
+    const pnl = Number((grossPnl - roundTripCost).toFixed(2));
+
+    // Apply 30-minute cooldown so we do not repeatedly churn the same token
+    this.cooldowns.set(pos.mint, Date.now() + 30 * 60 * 1000);
 
     this.state.balance = Number((this.state.balance + pnl).toFixed(2));
     this.state.trades += 1;
@@ -277,11 +295,11 @@ export class SolanaDeskEngine {
       slip: pos.slip,
       size: `${pos.sizePct}% of equity`,
       reason: pos.reason,
-      exitReason,
+      exitReason: `${exitReason} (net after $${roundTripCost.toFixed(2)} slip+fee)`,
     };
 
     const outcome = `${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`;
-    this.appendLog('EXIT', pos.symbol, exitReason, outcome, pnl);
+    this.appendLog('EXIT', pos.symbol, `${exitReason} (net after $${roundTripCost.toFixed(2)} cost)`, outcome, pnl);
 
     this.state.openPosition = null;
     this.state.executorStatus = 'FLAT';
@@ -318,11 +336,20 @@ export class SolanaDeskEngine {
         };
       });
 
-      // Pick first unseen pair (or cycle oldest)
-      let candidate = pairs.find((p) => !this.seenMints.has(p.baseToken.address));
+      // Pick first unseen pair not in 30m cooldown (or cycle oldest)
+      const now = Date.now();
+      let candidate = pairs.find((p) => {
+        const addr = p.baseToken.address;
+        const cd = this.cooldowns.get(addr) || 0;
+        return !this.seenMints.has(addr) && now >= cd;
+      });
       if (!candidate) {
         this.seenMints.clear();
-        candidate = pairs[0];
+        candidate = pairs.find((p) => now >= (this.cooldowns.get(p.baseToken.address) || 0));
+      }
+      if (!candidate) {
+        this.state.scannerNext = 'all active Solana pairs in 30m cooldown';
+        return;
       }
       const mint = candidate.baseToken.address;
       const symbol = `$${(candidate.baseToken.symbol || 'UNK').slice(0, 8)}`;
@@ -456,6 +483,7 @@ export class SolanaDeskEngine {
 
   reset() {
     this.seenMints.clear();
+    this.cooldowns.clear();
     this.state = this.createInitialState();
     this.emit();
     this.stepLiveSolana().then(() => this.emit());
