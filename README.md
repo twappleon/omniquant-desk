@@ -28,4 +28,7 @@ node server.mjs
 
 Then open [http://localhost:4173](http://localhost:4173) in your browser.
 
-For upgrading from Paper Trading to live Solana execution, see [LIVE_TRADING_SETUP.md](./LIVE_TRADING_SETUP.md).
+## Documentation & Live Trading Guide
+
+- 📘 **[LIVE_TRADING_SETUP.md](./LIVE_TRADING_SETUP.md)** — Step-by-step workflow to upgrade safely from Paper Trading to live Solana DEX execution (24h paper validation, burner wallet setup, Helius RPC, `.env` risk caps, and Jupiter swap signing).
+- ⚙️ **[.env.example](./.env.example)** — Environment variables & hard risk-limit template (`LIVE_TRADING`, `MAX_TRADE_SOL`, `MAX_DAILY_LOSS_PCT`, `MAX_SLIPPAGE_BPS`).
