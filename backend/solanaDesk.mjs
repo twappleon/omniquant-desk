@@ -162,6 +162,10 @@ export class SolanaDeskEngine {
     if (vol1h < 10000 && vol5m < 2500) {
       return { ok: false, type: 'SKIP', reason: `low volume (5m $${Math.round(vol5m)})` };
     }
+    const turnoverRatio = vol1h / liqUsd;
+    if (turnoverRatio < 0.5) {
+      return { ok: false, type: 'SKIP', reason: `low turnover (1h vol/liq ${turnoverRatio.toFixed(2)}x < 0.50x)` };
+    }
     if (chg5m < -3.0) {
       return { ok: false, type: 'SKIP', reason: `5m momentum ${chg5m.toFixed(1)}% < -3.0% (no knife-catching)` };
     }
@@ -234,7 +238,9 @@ export class SolanaDeskEngine {
       if (livePrice > pos.highPrice) pos.highPrice = livePrice;
 
       const pctChange = (livePrice - pos.entryPrice) / pos.entryPrice;
+      const maxPctChange = (pos.highPrice - pos.entryPrice) / pos.entryPrice;
       const drawdownFromHigh = (livePrice - pos.highPrice) / pos.highPrice;
+      const heldMinutes = (Date.now() - pos.openedAt) / 60000;
       const unrealizedPnl = Number((pos.sizeUsd * pctChange).toFixed(2));
 
       this.state.executorStatus = `OPEN ${pos.symbol}`;
@@ -248,13 +254,17 @@ export class SolanaDeskEngine {
         slip: pos.slip,
         size: `${pos.sizePct}% of equity`,
         reason: pos.reason,
-        exitReason: 'monitoring live price (TP +15% / SL -8%)',
+        exitReason: maxPctChange >= 0.05
+          ? 'breakeven armed (+1% floor / TP +15%)'
+          : 'monitoring live price (TP +15% / SL -8% / 45m)',
       };
 
-      // Check Take-Profit (+15%), Trailing Stop (-6% after +8%), or Stop-Loss (-8%)
+      // Check Take-Profit (+15%), Trailing Stop (-6% after +8%), Breakeven (+1% after +5%), Time Stop (45m), or Stop-Loss (-8%)
       let closeReason = null;
       if (pctChange >= 0.15) closeReason = 'take-profit +15% hit';
-      else if (pctChange >= 0.08 && drawdownFromHigh <= -0.06) closeReason = 'trailing stop hit';
+      else if (maxPctChange >= 0.08 && drawdownFromHigh <= -0.06) closeReason = 'trailing stop hit';
+      else if (maxPctChange >= 0.05 && pctChange <= 0.01) closeReason = 'breakeven stop +1% hit';
+      else if (heldMinutes >= 45 && pctChange < 0.04) closeReason = 'time-stop 45m stale exit';
       else if (pctChange <= -0.08) closeReason = 'stop-loss -8% hit';
 
       if (closeReason) {
@@ -365,6 +375,9 @@ export class SolanaDeskEngine {
         if (rug.type === 'FILTERED') this.state.filteredCount += 1;
         else this.state.skippedCount += 1;
 
+        // 10-minute silent cache for skipped/filtered mints to keep night.log clean
+        this.cooldowns.set(mint, Date.now() + 10 * 60 * 1000);
+
         this.state.rugcheckLast = `${rug.type.toLowerCase()} ${symbol}`;
         this.state.scannedTokens = this.state.scannedTokens.map((c, idx) =>
           idx === 0 ? { ...c, status: 'filtered' } : c
@@ -394,6 +407,7 @@ export class SolanaDeskEngine {
       const slipNum = parseFloat(slipStr);
       if (slipNum > 2.0) {
         this.state.skippedCount += 1;
+        this.cooldowns.set(mint, Date.now() + 10 * 60 * 1000);
         this.appendLog('SKIP', symbol, `slippage ${slipStr} > 2.0% cap`, 'not traded', 0);
         return;
       }
